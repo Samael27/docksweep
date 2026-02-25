@@ -1,0 +1,736 @@
+#!/usr/bin/env bash
+# docksweep — Smart Docker cleanup & disk space reclaimer
+# Zero-dependency, interactive, and safe by default
+# v1.0.0 — Built by Tabris, 2026-02-25
+#
+# Usage:
+#   docksweep [command] [options]
+#
+# Commands:
+#   scan      Analyze Docker disk usage (default)
+#   clean     Remove unused Docker resources
+#   schedule  Set up automatic cleanup via cron
+#   alert     Check disk and send Discord alert if low
+#
+# Options:
+#   -f, --force      Skip confirmation prompts
+#   -n, --dry-run    Show what would be cleaned without doing it
+#   -a, --all        Include resources from last 24h (default: keep recent)
+#   --keep-days N    Keep resources newer than N days (default: 1)
+#   --webhook URL    Discord webhook URL for alerts
+#   --threshold N    Disk usage % threshold for alerts (default: 80)
+#   --json           Output in JSON format
+#   --no-color       Disable color output
+#   -h, --help       Show this help
+#   -v, --version    Show version
+
+set -euo pipefail
+
+VERSION="1.0.0"
+KEEP_DAYS=1
+FORCE=false
+DRY_RUN=false
+ALL=false
+WEBHOOK=""
+THRESHOLD=80
+JSON_OUTPUT=false
+NO_COLOR=false
+COMMAND="scan"
+
+# Colors
+setup_colors() {
+  if [[ "$NO_COLOR" == "true" ]] || [[ ! -t 1 ]]; then
+    RED="" GREEN="" YELLOW="" BLUE="" CYAN="" MAGENTA="" BOLD="" DIM="" NC=""
+  else
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
+    CYAN='\033[0;36m'
+    MAGENTA='\033[0;35m'
+    BOLD='\033[1m'
+    DIM='\033[2m'
+    NC='\033[0m'
+  fi
+}
+
+# Helpers
+log()   { echo -e "$@"; }
+info()  { log "${BLUE}ℹ${NC} $*"; }
+ok()    { log "${GREEN}✓${NC} $*"; }
+warn()  { log "${YELLOW}⚠${NC} $*"; }
+err()   { log "${RED}✗${NC} $*" >&2; }
+
+human_size() {
+  local bytes=$1
+  if (( bytes >= 1073741824 )); then
+    echo "$(echo "scale=1; $bytes / 1073741824" | bc) GB"
+  elif (( bytes >= 1048576 )); then
+    echo "$(echo "scale=1; $bytes / 1048576" | bc) MB"
+  elif (( bytes >= 1024 )); then
+    echo "$(echo "scale=1; $bytes / 1024" | bc) KB"
+  else
+    echo "${bytes} B"
+  fi
+}
+
+# Check docker is available
+check_docker() {
+  if ! command -v docker &>/dev/null; then
+    err "Docker not found. Install Docker first."
+    exit 1
+  fi
+  if ! docker info &>/dev/null; then
+    err "Cannot connect to Docker daemon. Are you in the docker group?"
+    exit 1
+  fi
+}
+
+# Parse arguments
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      scan|clean|schedule|alert)
+        COMMAND="$1"
+        ;;
+      -f|--force)
+        FORCE=true
+        ;;
+      -n|--dry-run)
+        DRY_RUN=true
+        ;;
+      -a|--all)
+        ALL=true
+        KEEP_DAYS=0
+        ;;
+      --keep-days)
+        KEEP_DAYS="${2:?'--keep-days requires a number'}"
+        shift
+        ;;
+      --webhook)
+        WEBHOOK="${2:?'--webhook requires a URL'}"
+        shift
+        ;;
+      --threshold)
+        THRESHOLD="${2:?'--threshold requires a number'}"
+        shift
+        ;;
+      --json)
+        JSON_OUTPUT=true
+        ;;
+      --no-color)
+        NO_COLOR=true
+        ;;
+      -h|--help)
+        show_help
+        exit 0
+        ;;
+      -v|--version)
+        echo "docksweep v${VERSION}"
+        exit 0
+        ;;
+      *)
+        err "Unknown option: $1"
+        echo "Try 'docksweep --help'"
+        exit 1
+        ;;
+    esac
+    shift
+  done
+}
+
+show_help() {
+  cat << 'EOF'
+docksweep — Smart Docker cleanup & disk space reclaimer
+
+USAGE:
+  docksweep [command] [options]
+
+COMMANDS:
+  scan        Analyze Docker disk usage (default)
+  clean       Remove unused Docker resources
+  schedule    Set up automatic cleanup via cron
+  alert       Check disk and send Discord alert if low
+
+OPTIONS:
+  -f, --force       Skip confirmation prompts
+  -n, --dry-run     Show what would be cleaned without doing it
+  -a, --all         Include resources from last 24h
+  --keep-days N     Keep resources newer than N days (default: 1)
+  --webhook URL     Discord webhook URL for alerts
+  --threshold N     Disk usage % threshold for alerts (default: 80)
+  --json            Output in JSON format
+  --no-color        Disable color output
+  -h, --help        Show this help
+  -v, --version     Show version
+
+EXAMPLES:
+  docksweep                          # Scan disk usage
+  docksweep scan --json              # Scan in JSON format
+  docksweep clean --dry-run          # Preview cleanup
+  docksweep clean --force --all      # Clean everything, no prompts
+  docksweep clean --keep-days 7      # Keep stuff from last week
+  docksweep alert --webhook URL      # Alert if disk > 80%
+  docksweep schedule                 # Setup daily cron cleanup
+EOF
+}
+
+# ───────────────────────────────────────────────────────
+# SCAN: Analyze Docker disk usage
+# ───────────────────────────────────────────────────────
+
+get_disk_usage() {
+  local mount="${1:-/}"
+  df -B1 "$mount" | awk 'NR==2 {print $2, $3, $4, $5}'
+}
+
+count_stopped_containers() {
+  docker ps -a --filter "status=exited" --filter "status=dead" --filter "status=created" -q 2>/dev/null | wc -l | tr -d ' '
+}
+
+count_dangling_images() {
+  docker images -f "dangling=true" -q 2>/dev/null | wc -l | tr -d ' '
+}
+
+count_unused_images() {
+  # Images not used by any container (running or stopped)
+  local used_images
+  used_images=$(docker ps -a --format '{{.Image}}' 2>/dev/null | sort -u)
+  local all_images
+  all_images=$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>' | sort -u)
+  local count=0
+  while IFS= read -r img; do
+    if ! echo "$used_images" | grep -qF "$img"; then
+      count=$((count + 1))
+    fi
+  done <<< "$all_images"
+  echo "$count"
+}
+
+count_unused_volumes() {
+  docker volume ls -f "dangling=true" -q 2>/dev/null | wc -l | tr -d ' '
+}
+
+count_unused_networks() {
+  # Networks not used by running containers (exclude defaults)
+  local defaults="bridge|host|none"
+  docker network ls --format '{{.Name}}' 2>/dev/null | grep -vE "^($defaults)$" | while read -r net; do
+    local containers
+    containers=$(docker network inspect "$net" --format '{{len .Containers}}' 2>/dev/null || echo "0")
+    if [[ "$containers" == "0" ]]; then
+      echo "$net"
+    fi
+  done | wc -l | tr -d ' '
+}
+
+get_build_cache_size() {
+  # Get build cache size in bytes
+  docker system df -v 2>/dev/null | awk '/Build Cache/{found=1; next} found && /^[0-9a-f]/{sum+=$4} END{print sum+0}' || echo "0"
+}
+
+get_docker_data_size() {
+  # Total docker disk usage
+  docker system df --format '{{.Size}}' 2>/dev/null | head -1 || echo "unknown"
+}
+
+cmd_scan() {
+  log ""
+  log "${BOLD}🐳 Docker Disk Usage Report${NC}"
+  log "${DIM}$(date '+%Y-%m-%d %H:%M:%S')${NC}"
+  log ""
+
+  # System disk
+  local disk_info
+  disk_info=$(get_disk_usage "/")
+  local total used avail pct
+  total=$(echo "$disk_info" | awk '{print $1}')
+  used=$(echo "$disk_info" | awk '{print $2}')
+  avail=$(echo "$disk_info" | awk '{print $3}')
+  pct=$(echo "$disk_info" | awk '{print $4}' | tr -d '%')
+
+  local pct_color="$GREEN"
+  if (( pct >= 90 )); then pct_color="$RED"
+  elif (( pct >= 80 )); then pct_color="$YELLOW"
+  fi
+
+  log "${BOLD}  System Disk${NC}"
+  log "  Total: $(human_size "$total")  |  Used: $(human_size "$used")  |  Free: $(human_size "$avail")  |  ${pct_color}${pct}%${NC}"
+
+  # Progress bar
+  local bar_width=40
+  local filled=$(( pct * bar_width / 100 ))
+  local empty=$(( bar_width - filled ))
+  printf "  ["
+  printf "${pct_color}"
+  for ((i=0; i<filled; i++)); do printf "█"; done
+  printf "${NC}${DIM}"
+  for ((i=0; i<empty; i++)); do printf "░"; done
+  printf "${NC}]\n"
+  log ""
+
+  # Docker system df
+  log "${BOLD}  Docker Resources${NC}"
+  log ""
+
+  # Get docker system df output and parse with python for reliability
+  local df_json
+  df_json=$(docker system df --format json 2>/dev/null || echo "")
+  
+  local images_total images_active images_size images_reclaim
+  local containers_total containers_active containers_size containers_reclaim
+  local volumes_total volumes_active volumes_size volumes_reclaim
+  local cache_total cache_active cache_size cache_reclaim
+
+  if [[ -n "$df_json" ]]; then
+    # Docker --format json outputs one JSON object per line
+    images_total=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Images']; print(d[0]['TotalCount'] if d else 0)" 2>/dev/null || echo "0")
+    images_active=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Images']; print(d[0]['Active'] if d else 0)" 2>/dev/null || echo "0")
+    images_size=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Images']; print(d[0]['Size'] if d else '0B')" 2>/dev/null || echo "0B")
+    images_reclaim=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Images']; print(d[0]['Reclaimable'] if d else '0B')" 2>/dev/null || echo "0B")
+
+    containers_total=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Containers']; print(d[0]['TotalCount'] if d else 0)" 2>/dev/null || echo "0")
+    containers_active=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Containers']; print(d[0]['Active'] if d else 0)" 2>/dev/null || echo "0")
+    containers_size=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Containers']; print(d[0]['Size'] if d else '0B')" 2>/dev/null || echo "0B")
+    containers_reclaim=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Containers']; print(d[0]['Reclaimable'] if d else '0B')" 2>/dev/null || echo "0B")
+
+    volumes_total=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Local Volumes']; print(d[0]['TotalCount'] if d else 0)" 2>/dev/null || echo "0")
+    volumes_active=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Local Volumes']; print(d[0]['Active'] if d else 0)" 2>/dev/null || echo "0")
+    volumes_size=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Local Volumes']; print(d[0]['Size'] if d else '0B')" 2>/dev/null || echo "0B")
+    volumes_reclaim=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Local Volumes']; print(d[0]['Reclaimable'] if d else '0B')" 2>/dev/null || echo "0B")
+
+    cache_total=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Build Cache']; print(d[0]['TotalCount'] if d else 0)" 2>/dev/null || echo "0")
+    cache_active=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Build Cache']; print(d[0]['Active'] if d else 0)" 2>/dev/null || echo "0")
+    cache_size=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Build Cache']; print(d[0]['Size'] if d else '0B')" 2>/dev/null || echo "0B")
+    cache_reclaim=$(echo "$df_json" | python3 -c "import sys,json; lines=[json.loads(l) for l in sys.stdin]; d=[x for x in lines if x.get('Type')=='Build Cache']; print(d[0]['Reclaimable'] if d else '0B')" 2>/dev/null || echo "0B")
+  else
+    # Fallback: parse table output
+    local df_output
+    df_output=$(docker system df 2>/dev/null)
+    images_total=$(echo "$df_output" | awk '/Images/{print $2}'); images_active=$(echo "$df_output" | awk '/Images/{print $3}')
+    images_size="?"; images_reclaim="?"
+    containers_total=$(echo "$df_output" | awk '/Containers/{print $2}'); containers_active=$(echo "$df_output" | awk '/Containers/{print $3}')
+    containers_size="?"; containers_reclaim="?"
+    volumes_total=$(echo "$df_output" | awk '/Local Volumes/{print $3}'); volumes_active=$(echo "$df_output" | awk '/Local Volumes/{print $4}')
+    volumes_size="?"; volumes_reclaim="?"
+    cache_total="0"; cache_active="0"; cache_size="?"; cache_reclaim="?"
+  fi
+
+  printf "  ${DIM}%-18s %-8s %-8s %-12s %s${NC}\n" "TYPE" "TOTAL" "ACTIVE" "SIZE" "RECLAIMABLE"
+  printf "  ${DIM}%-18s %-8s %-8s %-12s %s${NC}\n" "──────────────────" "────────" "────────" "────────────" "────────────"
+  printf "  %-18s %-8s %-8s %-12s %s\n" "Images" "$images_total" "$images_active" "$images_size" "$images_reclaim"
+  printf "  %-18s %-8s %-8s %-12s %s\n" "Containers" "$containers_total" "$containers_active" "$containers_size" "$containers_reclaim"
+  printf "  %-18s %-8s %-8s %-12s %s\n" "Local Volumes" "$volumes_total" "$volumes_active" "$volumes_size" "$volumes_reclaim"
+  printf "  %-18s %-8s %-8s %-12s %s\n" "Build Cache" "$cache_total" "$cache_active" "$cache_size" "$cache_reclaim"
+  log ""
+
+  # Stopped containers detail
+  local stopped
+  stopped=$(count_stopped_containers)
+  if (( stopped > 0 )); then
+    log "${BOLD}  Stopped Containers (${stopped})${NC}"
+    docker ps -a --filter "status=exited" --filter "status=dead" --filter "status=created" \
+      --format '  {{.Names}}\t{{.Status}}\t{{.Size}}' 2>/dev/null | head -20
+    log ""
+  fi
+
+  # Dangling images
+  local dangling
+  dangling=$(count_dangling_images)
+  if (( dangling > 0 )); then
+    log "${BOLD}  Dangling Images (${dangling})${NC}"
+    docker images -f "dangling=true" --format '  {{.ID}}\t{{.Size}}\t{{.CreatedSince}}' 2>/dev/null | head -20
+    log ""
+  fi
+
+  # Unused volumes
+  local unused_vols
+  unused_vols=$(count_unused_volumes)
+  if (( unused_vols > 0 )); then
+    log "${BOLD}  Unused Volumes (${unused_vols})${NC}"
+    docker volume ls -f "dangling=true" --format '  {{.Name}}' 2>/dev/null | head -20
+    log ""
+  fi
+
+  # Summary
+  log "${BOLD}  💡 Recommendations${NC}"
+  local has_recs=false
+
+  if (( stopped > 0 )); then
+    log "  ${YELLOW}→${NC} ${stopped} stopped container(s) can be removed"
+    has_recs=true
+  fi
+  if (( dangling > 0 )); then
+    log "  ${YELLOW}→${NC} ${dangling} dangling image(s) wasting disk space"
+    has_recs=true
+  fi
+  if (( unused_vols > 0 )); then
+    log "  ${YELLOW}→${NC} ${unused_vols} unused volume(s) can be purged"
+    has_recs=true
+  fi
+  if (( pct >= 80 )); then
+    log "  ${RED}→${NC} Disk at ${pct}% — cleanup recommended!"
+    has_recs=true
+  fi
+
+  if [[ "$has_recs" == "false" ]]; then
+    log "  ${GREEN}✓${NC} Docker is clean! Nothing to reclaim."
+  else
+    log ""
+    log "  Run ${CYAN}docksweep clean --dry-run${NC} to preview cleanup"
+    log "  Run ${CYAN}docksweep clean${NC} to reclaim space"
+  fi
+  log ""
+
+  # JSON output
+  if [[ "$JSON_OUTPUT" == "true" ]]; then
+    cat << ENDJSON
+{
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "disk": {
+    "total_bytes": $total,
+    "used_bytes": $used,
+    "available_bytes": $avail,
+    "usage_percent": $pct
+  },
+  "docker": {
+    "images": { "total": $images_total, "active": $images_active },
+    "containers": { "total": $containers_total, "active": $containers_active },
+    "volumes": { "total": $volumes_total, "active": $volumes_active },
+    "build_cache": { "total": ${cache_total:-0}, "active": ${cache_active:-0} }
+  },
+  "reclaimable": {
+    "stopped_containers": $stopped,
+    "dangling_images": $dangling,
+    "unused_volumes": $unused_vols
+  }
+}
+ENDJSON
+  fi
+}
+
+# ───────────────────────────────────────────────────────
+# CLEAN: Remove unused Docker resources
+# ───────────────────────────────────────────────────────
+
+cmd_clean() {
+  log ""
+  log "${BOLD}🧹 Docker Cleanup${NC}"
+  log "${DIM}$(date '+%Y-%m-%d %H:%M:%S')${NC}"
+  log ""
+
+  local filter_flag=""
+  if [[ "$ALL" == "false" ]] && (( KEEP_DAYS > 0 )); then
+    local hours=$(( KEEP_DAYS * 24 ))
+    filter_flag="--filter until=${hours}h"
+    info "Keeping resources newer than ${KEEP_DAYS} day(s)"
+  else
+    info "Cleaning ALL unused resources (including recent)"
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "${YELLOW}  DRY RUN — nothing will be deleted${NC}"
+  fi
+  log ""
+
+  local total_reclaimed=0
+
+  # 1. Stopped containers
+  local stopped
+  stopped=$(count_stopped_containers)
+  if (( stopped > 0 )); then
+    log "${BOLD}  1. Stopped Containers (${stopped})${NC}"
+    docker ps -a --filter "status=exited" --filter "status=dead" --filter "status=created" \
+      --format '     {{.Names}} ({{.Status}}, {{.Size}})' 2>/dev/null | head -15
+    if (( stopped > 15 )); then
+      log "     ... and $((stopped - 15)) more"
+    fi
+
+    if [[ "$DRY_RUN" == "false" ]]; then
+      if [[ "$FORCE" == "true" ]] || confirm "  Remove ${stopped} stopped containers?"; then
+        local before_containers after_containers
+        docker container prune -f $filter_flag 2>/dev/null | tail -1
+        ok "Stopped containers removed"
+      fi
+    else
+      log "  ${DIM}→ Would remove ${stopped} containers${NC}"
+    fi
+    log ""
+  else
+    log "  ${GREEN}✓${NC} No stopped containers"
+    log ""
+  fi
+
+  # 2. Dangling images
+  local dangling
+  dangling=$(count_dangling_images)
+  if (( dangling > 0 )); then
+    log "${BOLD}  2. Dangling Images (${dangling})${NC}"
+    docker images -f "dangling=true" --format '     {{.ID}} ({{.Size}}, {{.CreatedSince}})' 2>/dev/null | head -15
+
+    if [[ "$DRY_RUN" == "false" ]]; then
+      if [[ "$FORCE" == "true" ]] || confirm "  Remove ${dangling} dangling images?"; then
+        docker image prune -f $filter_flag 2>/dev/null | tail -1
+        ok "Dangling images removed"
+      fi
+    else
+      log "  ${DIM}→ Would remove ${dangling} dangling images${NC}"
+    fi
+    log ""
+  else
+    log "  ${GREEN}✓${NC} No dangling images"
+    log ""
+  fi
+
+  # 3. Unused images (not dangling, but not used by any container)
+  if [[ "$ALL" == "true" ]]; then
+    local unused_imgs
+    unused_imgs=$(count_unused_images)
+    if (( unused_imgs > 0 )); then
+      log "${BOLD}  3. Unused Images (${unused_imgs})${NC}"
+      log "  ${YELLOW}⚠ These images are not used by any container${NC}"
+
+      if [[ "$DRY_RUN" == "false" ]]; then
+        if [[ "$FORCE" == "true" ]] || confirm "  Remove ${unused_imgs} unused images?"; then
+          docker image prune -a -f $filter_flag 2>/dev/null | tail -1
+          ok "Unused images removed"
+        fi
+      else
+        log "  ${DIM}→ Would remove ${unused_imgs} unused images${NC}"
+      fi
+      log ""
+    fi
+  fi
+
+  # 4. Unused volumes
+  local unused_vols
+  unused_vols=$(count_unused_volumes)
+  if (( unused_vols > 0 )); then
+    log "${BOLD}  4. Unused Volumes (${unused_vols})${NC}"
+    docker volume ls -f "dangling=true" --format '     {{.Name}}' 2>/dev/null | head -15
+    if (( unused_vols > 15 )); then
+      log "     ... and $((unused_vols - 15)) more"
+    fi
+
+    if [[ "$DRY_RUN" == "false" ]]; then
+      log "  ${RED}⚠ WARNING: Volume data is irrecoverable!${NC}"
+      if [[ "$FORCE" == "true" ]] || confirm "  Remove ${unused_vols} unused volumes? (DATA LOSS!)"; then
+        docker volume prune -f 2>/dev/null | tail -1
+        ok "Unused volumes removed"
+      fi
+    else
+      log "  ${DIM}→ Would remove ${unused_vols} volumes${NC}"
+    fi
+    log ""
+  else
+    log "  ${GREEN}✓${NC} No unused volumes"
+    log ""
+  fi
+
+  # 5. Build cache
+  log "${BOLD}  5. Build Cache${NC}"
+  if [[ "$DRY_RUN" == "false" ]]; then
+    if [[ "$FORCE" == "true" ]] || confirm "  Prune build cache?"; then
+      docker builder prune -f $filter_flag 2>/dev/null | tail -1
+      ok "Build cache pruned"
+    fi
+  else
+    log "  ${DIM}→ Would prune build cache${NC}"
+  fi
+  log ""
+
+  # 6. Unused networks
+  local unused_nets
+  unused_nets=$(count_unused_networks)
+  if (( unused_nets > 0 )); then
+    log "${BOLD}  6. Unused Networks (${unused_nets})${NC}"
+    if [[ "$DRY_RUN" == "false" ]]; then
+      if [[ "$FORCE" == "true" ]] || confirm "  Remove ${unused_nets} unused networks?"; then
+        docker network prune -f $filter_flag 2>/dev/null | tail -1
+        ok "Unused networks removed"
+      fi
+    else
+      log "  ${DIM}→ Would remove ${unused_nets} unused networks${NC}"
+    fi
+    log ""
+  fi
+
+  # Final report
+  log "${BOLD}  📊 After Cleanup${NC}"
+  docker system df 2>/dev/null | while IFS= read -r line; do
+    echo "  $line"
+  done
+  log ""
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "  Run ${CYAN}docksweep clean${NC} (without --dry-run) to apply."
+  fi
+  log ""
+}
+
+confirm() {
+  local prompt="$1"
+  if [[ "$FORCE" == "true" ]]; then
+    return 0
+  fi
+  echo -n -e "${prompt} [y/N] "
+  read -r answer
+  [[ "$answer" =~ ^[Yy]$ ]]
+}
+
+# ───────────────────────────────────────────────────────
+# ALERT: Check disk and send Discord webhook
+# ───────────────────────────────────────────────────────
+
+cmd_alert() {
+  local disk_info
+  disk_info=$(get_disk_usage "/")
+  local pct
+  pct=$(echo "$disk_info" | awk '{print $4}' | tr -d '%')
+  local total used avail
+  total=$(echo "$disk_info" | awk '{print $1}')
+  used=$(echo "$disk_info" | awk '{print $2}')
+  avail=$(echo "$disk_info" | awk '{print $3}')
+
+  if (( pct < THRESHOLD )); then
+    ok "Disk at ${pct}% (threshold: ${THRESHOLD}%) — all good"
+    return 0
+  fi
+
+  local stopped dangling unused_vols
+  stopped=$(count_stopped_containers)
+  dangling=$(count_dangling_images)
+  unused_vols=$(count_unused_volumes)
+
+  local severity="warning"
+  local color=16776960  # yellow
+  if (( pct >= 95 )); then
+    severity="critical"
+    color=16711680  # red
+  elif (( pct >= 90 )); then
+    severity="high"
+    color=16744448  # orange
+  fi
+
+  warn "Disk at ${pct}% — ${severity} alert"
+
+  if [[ -n "$WEBHOOK" ]]; then
+    local hostname
+    hostname=$(hostname 2>/dev/null || echo "unknown")
+
+    local payload
+    payload=$(cat << ENDJSON
+{
+  "embeds": [{
+    "title": "🐳 Docker Disk Alert — ${severity^^}",
+    "description": "Disk usage on **${hostname}** has reached **${pct}%**",
+    "color": ${color},
+    "fields": [
+      { "name": "💾 Disk", "value": "$(human_size "$used") / $(human_size "$total") ($(human_size "$avail") free)", "inline": true },
+      { "name": "📊 Usage", "value": "${pct}%", "inline": true },
+      { "name": "🧹 Reclaimable", "value": "${stopped} stopped containers\n${dangling} dangling images\n${unused_vols} unused volumes", "inline": false },
+      { "name": "💡 Action", "value": "\`docksweep clean --force\`", "inline": false }
+    ],
+    "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  }]
+}
+ENDJSON
+)
+
+    local http_code
+    http_code=$(curl -s -o /dev/null -w "%{http_code}" \
+      -H "Content-Type: application/json" \
+      -d "$payload" \
+      "$WEBHOOK" 2>/dev/null)
+
+    if [[ "$http_code" == "204" || "$http_code" == "200" ]]; then
+      ok "Discord alert sent"
+    else
+      err "Discord webhook failed (HTTP ${http_code})"
+    fi
+  else
+    warn "No --webhook URL provided, skipping Discord alert"
+    info "Use: docksweep alert --webhook YOUR_DISCORD_WEBHOOK_URL --threshold ${THRESHOLD}"
+  fi
+}
+
+# ───────────────────────────────────────────────────────
+# SCHEDULE: Setup cron job
+# ───────────────────────────────────────────────────────
+
+cmd_schedule() {
+  log ""
+  log "${BOLD}📅 Schedule Automatic Cleanup${NC}"
+  log ""
+
+  local script_path
+  script_path=$(readlink -f "$0" 2>/dev/null || echo "$0")
+
+  local cron_daily="0 3 * * * ${script_path} clean --force --keep-days 3 >> /var/log/docksweep.log 2>&1"
+  local cron_alert=""
+
+  if [[ -n "$WEBHOOK" ]]; then
+    cron_alert="*/30 * * * * ${script_path} alert --webhook ${WEBHOOK} --threshold ${THRESHOLD} >> /var/log/docksweep.log 2>&1"
+  fi
+
+  log "  Proposed cron entries:"
+  log ""
+  log "  ${CYAN}# Daily cleanup at 3 AM (keep last 3 days)${NC}"
+  log "  ${cron_daily}"
+
+  if [[ -n "$cron_alert" ]]; then
+    log ""
+    log "  ${CYAN}# Disk alert every 30 minutes${NC}"
+    log "  ${cron_alert}"
+  fi
+
+  log ""
+
+  if [[ "$FORCE" == "true" ]] || confirm "  Install these cron entries?"; then
+    # Check if already installed
+    local existing
+    existing=$(crontab -l 2>/dev/null || true)
+
+    if echo "$existing" | grep -q "docksweep"; then
+      warn "docksweep cron entries already exist. Replacing..."
+      existing=$(echo "$existing" | grep -v "docksweep")
+    fi
+
+    local new_cron="${existing}
+# docksweep — Docker cleanup
+${cron_daily}"
+
+    if [[ -n "$cron_alert" ]]; then
+      new_cron="${new_cron}
+# docksweep — Disk alert
+${cron_alert}"
+    fi
+
+    echo "$new_cron" | crontab -
+    ok "Cron jobs installed"
+    log ""
+    log "  View with: ${CYAN}crontab -l${NC}"
+    log "  Remove with: ${CYAN}crontab -l | grep -v docksweep | crontab -${NC}"
+    log "  Logs at: ${CYAN}/var/log/docksweep.log${NC}"
+  fi
+  log ""
+}
+
+# ───────────────────────────────────────────────────────
+# MAIN
+# ───────────────────────────────────────────────────────
+
+main() {
+  parse_args "$@"
+  setup_colors
+  check_docker
+
+  case "$COMMAND" in
+    scan)     cmd_scan ;;
+    clean)    cmd_clean ;;
+    schedule) cmd_schedule ;;
+    alert)    cmd_alert ;;
+    *)        err "Unknown command: $COMMAND"; exit 1 ;;
+  esac
+}
+
+main "$@"
